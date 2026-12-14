@@ -36,19 +36,26 @@ MONTHS = {
     "січня": 1, "лютого": 2, "березня": 3, "квітня": 4, "травня": 5, "червня": 6,
     "липня": 7, "серпня": 8, "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
 }
-DATE_RE = re.compile(r"ГПВ\s+на\s+(\d{1,2})\s+([А-Яа-яІіЇїЄєҐґ']+)", re.IGNORECASE)
+# дата у будь-якому місці поста: «ГПВ на 13 Грудня», «15 Грудня по Запорізькій області...»
+DATE_RE = re.compile(r"(?<!\d)(\d{1,2})\s+(" + "|".join(MONTHS) + r")", re.IGNORECASE)
+# запасний варіант: «15.12»
+DATE_NUM_RE = re.compile(r"(?<![\d.:])(\d{1,2})\.(\d{2})(?![\d.:])")
+TOPIC_RE = re.compile(r"ГПВ|погодинн", re.IGNORECASE)
 INTERVAL_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})")
 
 
 def parse_post(text: str, queue: str, ref_year: int):
     """Повертає (дата, [(від, до), ...]) або None, якщо пост не про ГПВ або без нашої черги."""
+    if not TOPIC_RE.search(text):
+        return None
     m = DATE_RE.search(text)
-    if not m:
-        return None
-    month = MONTHS.get(m.group(2).lower())
-    if not month:
-        return None
-    day = int(m.group(1))
+    if m:
+        day, month = int(m.group(1)), MONTHS[m.group(2).lower()]
+    else:
+        m = DATE_NUM_RE.search(text)
+        if not m or not 1 <= int(m.group(2)) <= 12:
+            return None
+        day, month = int(m.group(1)), int(m.group(2))
     line = re.search(rf"^\s*{re.escape(queue)}\s*:\s*(.*)$", text, re.MULTILINE)
     if not line:
         return None
@@ -63,22 +70,27 @@ def parse_post(text: str, queue: str, ref_year: int):
     return datetime(year, month, day).date(), intervals
 
 
-def fetch_posts(channel: str):
-    """Останні ~20 постів з веб-версії каналу: [(id, текст)] від старих до нових."""
-    html = requests.get(f"https://t.me/s/{channel}", timeout=30,
-                        headers={"User-Agent": "Mozilla/5.0"}).text
-    soup = BeautifulSoup(html, "html.parser")
-    posts = []
-    for msg in soup.select("div.tgme_widget_message[data-post]"):
-        body = msg.select_one("div.tgme_widget_message_text")
-        if not body:
-            continue
-        for br in body.find_all("br"):
-            br.replace_with("\n")
-        post_id = int(msg["data-post"].split("/")[-1])
-        posts.append((post_id, body.get_text()))
-    posts.sort()
-    return posts
+def fetch_posts(channel: str, pages: int = 3):
+    """Останні ~60 постів з веб-версії каналу: [(id, текст)] від старих до нових."""
+    posts, before = {}, None
+    for _ in range(pages):
+        url = f"https://t.me/s/{channel}" + (f"?before={before}" if before else "")
+        html = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"}).text
+        soup = BeautifulSoup(html, "html.parser")
+        ids = []
+        for msg in soup.select("div.tgme_widget_message[data-post]"):
+            post_id = int(msg["data-post"].split("/")[-1])
+            ids.append(post_id)
+            body = msg.select_one("div.tgme_widget_message_text")
+            if not body:
+                continue
+            for br in body.find_all("br"):
+                br.replace_with("\n")
+            posts[post_id] = body.get_text()
+        if not ids:
+            break
+        before = min(ids)
+    return sorted(posts.items())
 
 
 def load_state():
@@ -146,12 +158,17 @@ def process(chat_id, queue, posts, today, wanted, sub_state):
         if parsed and parsed[0] in wanted:
             latest[parsed[0]] = parsed[1]  # пости йдуть від старих до нових — новіший перезапише
 
+    sent = sub_state.get("days", {})  # дата -> intervals, які вже надсилали
+    # якщо пост про день уже зник з веб-версії каналу — беремо те, що надсилали раніше
+    for d in wanted:
+        if d not in latest and d.isoformat() in sent:
+            latest[d] = [tuple(i) for i in sent[d.isoformat()]]
+
     schedule = [(d, latest[d]) for d in wanted if d in latest]
     if not schedule:
         print(f"[{queue}] графіка на сьогодні/завтра поки немає")
         return None
 
-    sent = sub_state.get("days", {})  # дата -> intervals, які вже надсилали
     current = {d.isoformat(): [list(i) for i in iv] for d, iv in schedule}
     prev = {d: [tuple(i) for i in sent[d.isoformat()]]
             for d, _ in schedule
