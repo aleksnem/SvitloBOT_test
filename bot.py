@@ -9,6 +9,8 @@
   BOT_TOKEN   — токен бота від @BotFather
   CHAT_ID     — куди слати: ваш id або id приватного каналу (-100...)
   QUEUE       — черга, напр. 6.2
+  SUBSCRIBERS — (необов'язково) додаткові отримувачі, кожен зі своєю чергою:
+                "id=черга, id=черга", напр. "123456789=3.1, -1001234567890=2.2"
   CHANNEL     — канал-джерело, за замовчуванням zoe_alarm
 """
 import json
@@ -92,9 +94,9 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def caption(schedule, prev, tomorrow):
+def caption(queue, schedule, prev, tomorrow):
     today = datetime.now(TZ).date()
-    lines = [f"<b>Черга {QUEUE}</b>"]
+    lines = [f"<b>Черга {queue}</b>"]
     for d, intervals in schedule:
         label = "Сьогодні" if d == today else "Завтра"
         mark = " · <b>оновлено</b>" if d in prev else ""
@@ -114,60 +116,92 @@ def caption(schedule, prev, tomorrow):
     return "\n".join(lines)
 
 
-def send_photo(png_bytes, text):
+def send_photo(chat_id, png_bytes, text):
     r = requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": CHAT_ID, "caption": text, "parse_mode": "HTML"},
+        data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
         files={"photo": ("grafik.png", png_bytes, "image/png")},
         timeout=60,
     )
     r.raise_for_status()
 
 
-def main():
-    today = datetime.now(TZ).date()
-    wanted = [today, today + timedelta(days=1)]
+def subscribers():
+    """[(chat_id, queue), ...] — основний отримувач + SUBSCRIBERS."""
+    subs = []
+    if CHAT_ID:
+        subs.append((CHAT_ID.strip(), QUEUE.strip()))
+    for item in re.split(r"[,;\n]+", os.environ.get("SUBSCRIBERS", "")):
+        if "=" in item:
+            chat, queue = item.split("=", 1)
+            subs.append((chat.strip(), queue.strip()))
+    return subs or [("", QUEUE)]  # без отримувачів — режим перевірки (preview.png)
 
+
+def process(chat_id, queue, posts, today, wanted, sub_state):
+    """Обробляє одного отримувача. Повертає новий стан або None, якщо нічого не слали."""
     latest = {}  # дата -> intervals з найновішого поста про цю дату
-    for _, text in fetch_posts(CHANNEL):
-        parsed = parse_post(text, QUEUE, today.year)
+    for text in posts:
+        parsed = parse_post(text, queue, today.year)
         if parsed and parsed[0] in wanted:
             latest[parsed[0]] = parsed[1]  # пости йдуть від старих до нових — новіший перезапише
 
     schedule = [(d, latest[d]) for d in wanted if d in latest]
     if not schedule:
-        print("Графіка на сьогодні/завтра поки немає")
-        return
+        print(f"[{queue}] графіка на сьогодні/завтра поки немає")
+        return None
 
-    state = load_state()
-    sent = state.get("days", {})  # дата -> intervals, які вже надсилали
+    sent = sub_state.get("days", {})  # дата -> intervals, які вже надсилали
     current = {d.isoformat(): [list(i) for i in iv] for d, iv in schedule}
-
-    # дні, графік яких змінився відносно вже надісланого
     prev = {d: [tuple(i) for i in sent[d.isoformat()]]
             for d, _ in schedule
             if d.isoformat() in sent and sent[d.isoformat()] != current[d.isoformat()]}
     new_days = [d for d, _ in schedule if d.isoformat() not in sent]
-    new_day_started = state.get("today") != today.isoformat()
+    new_day_started = sub_state.get("today") != today.isoformat()
 
     if not prev and not new_days and not new_day_started:
-        print("Без змін")
-        return
+        print(f"[{queue}] без змін")
+        return None
 
-    png = render(QUEUE, schedule, today, prev=prev, tomorrow=wanted[1])
-    if BOT_TOKEN and CHAT_ID:
-        send_photo(png, caption(schedule, prev, wanted[1]))
-        print("Надіслано")
+    png = render(queue, schedule, today, prev=prev, tomorrow=wanted[1])
+    text = caption(queue, schedule, prev, wanted[1])
+    if BOT_TOKEN and chat_id:
+        send_photo(chat_id, png, text)
+        print(f"[{queue}] надіслано в {chat_id}")
     else:
-        with open("preview.png", "wb") as f:
+        with open(f"preview-{queue}.png", "wb") as f:
             f.write(png)
-        print(caption(schedule, prev, wanted[1]))
-        print("BOT_TOKEN/CHAT_ID не задано — збережено preview.png")
+        print(text)
+        print(f"[{queue}] BOT_TOKEN/CHAT_ID не задано — збережено preview-{queue}.png")
 
-    # зберігаємо тільки сьогодні/завтра, старе викидаємо
     keep = {k: v for k, v in sent.items() if k >= today.isoformat()}
     keep.update(current)
-    save_state({"today": today.isoformat(), "days": keep})
+    return {"today": today.isoformat(), "days": keep}
+
+
+def main():
+    today = datetime.now(TZ).date()
+    wanted = [today, today + timedelta(days=1)]
+    posts = [text for _, text in fetch_posts(CHANNEL)]
+
+    state = load_state()
+    if "days" in state:  # стан зі старої версії (один отримувач) — переносимо
+        state = {"subs": {f"{CHAT_ID.strip()}|{QUEUE.strip()}": state}}
+    subs_state = state.get("subs", {})
+
+    failed = False
+    for chat_id, queue in subscribers():
+        key = f"{chat_id}|{queue}"
+        try:
+            new = process(chat_id, queue, posts, today, wanted, subs_state.get(key, {}))
+        except Exception as e:  # помилка одного отримувача не зупиняє інших
+            print(f"[{queue}] помилка для {chat_id}: {e}")
+            failed = True
+            continue
+        if new:
+            subs_state[key] = new
+            save_state({"subs": subs_state})  # зберігаємо одразу, щоб не задублювати
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
