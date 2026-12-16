@@ -2,8 +2,8 @@ name: check-schedule
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # кожні 10 хв (GitHub може запізнюватися на кілька хвилин)
-  workflow_dispatch:          # ручний запуск і кнопка «Мій графік зараз» у боті
+    - cron: "*/10 * * * *"   # запасний розклад; основний — Cloudflare кожні 10 хв (GitHub буває неточним)
+  workflow_dispatch:          # ручний запуск, розклад з Cloudflare і кнопка «Мій графік зараз»
     inputs:
       chat_id:
         description: "Кому надіслати графік негайно (порожньо = звичайна перевірка)"
@@ -40,12 +40,22 @@ jobs:
           STYLE: ${{ vars.STYLE }}
           CHANNEL: ${{ vars.CHANNEL || 'zoe_alarm' }}
       - name: save state
-        if: always() && !inputs.chat_id
+        if: always()
         run: |
+          [ -f state_update.json ] || exit 0
+          cp state_update.json /tmp/state_update.json
           git config user.name "svitlo-bot"
           git config user.email "svitlo-bot@users.noreply.github.com"
-          git add state.json || true
-          git diff --cached --quiet && exit 0
-          git commit -m "state"
-          git pull --rebase
-          git push
+          # беремо найсвіжіший state.json, додаємо свої зміни і пушимо; якщо хтось встиг раніше — повторюємо
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            cp /tmp/state_update.json state_update.json
+            python merge_state.py
+            git add state.json
+            git diff --cached --quiet && exit 0
+            git commit -qm "state"
+            git push -q origin HEAD:main && exit 0
+            sleep $((RANDOM % 6 + 2))
+          done
+          exit 1
