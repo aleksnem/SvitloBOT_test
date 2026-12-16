@@ -3,13 +3,19 @@ name: check-schedule
 on:
   schedule:
     - cron: "*/10 * * * *"   # кожні 10 хв (GitHub може запізнюватися на кілька хвилин)
-  workflow_dispatch:          # кнопка ручного запуску
+  workflow_dispatch:          # ручний запуск і кнопка «Мій графік зараз» у боті
+    inputs:
+      chat_id:
+        description: "Кому надіслати графік негайно (порожньо = звичайна перевірка)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 concurrency:
-  group: check
+  # звичайні перевірки йдуть по черзі; запити «зараз» — окремо для кожної людини
+  group: check-${{ inputs.chat_id || 'schedule' }}
   cancel-in-progress: false
 
 jobs:
@@ -27,12 +33,19 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           SUBSCRIBERS: ${{ secrets.SUBSCRIBERS }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          SHARED_SECRET: ${{ secrets.SHARED_SECRET }}
+          FORCE_CHAT: ${{ inputs.chat_id }}
           QUEUE: ${{ vars.QUEUE || '6.2' }}
+          STYLE: ${{ vars.STYLE }}
           CHANNEL: ${{ vars.CHANNEL || 'zoe_alarm' }}
       - name: save state
-        if: always()
+        if: always() && !inputs.chat_id
         run: |
           git config user.name "svitlo-bot"
           git config user.email "svitlo-bot@users.noreply.github.com"
           git add state.json || true
-          git diff --cached --quiet || (git commit -m "state" && git push)
+          git diff --cached --quiet && exit 0
+          git commit -m "state"
+          git pull --rebase
+          git push
