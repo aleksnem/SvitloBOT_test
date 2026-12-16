@@ -113,6 +113,24 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+# Зміни стану за цей запуск. Їх зливає з найсвіжішим state.json скрипт merge_state.py,
+# тому одночасні запуски (розклад + кнопка «зараз») не перетирають один одного.
+UPDATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state_update.json")
+UPDATE = {"set": {}, "drop": []}
+
+
+def record(subs_state, key, value=None, drop=False):
+    if drop:
+        subs_state.pop(key, None)
+        UPDATE["drop"].append(key)
+    else:
+        subs_state[key] = value
+        UPDATE["set"][key] = value
+    save_state({"subs": subs_state})
+    with open(UPDATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(UPDATE, f, ensure_ascii=False, indent=2)
+
+
 WD = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
 DEFAULTS = {"style": "detailed", "days": "both", "sound": "all", "caption": "short"}
 
@@ -268,20 +286,26 @@ def process(sub, posts, now, sub_state):
 
 
 def force_send(chat_id, subs, posts, now, subs_state):
-    """Кнопка «Мій графік зараз»: шле поточний графік негайно, стан не змінює."""
+    """Кнопка «Мій графік зараз»: шле поточний графік негайно і запам'ятовує це,
+    щоб наступна перевірка за розкладом не надіслала те саме вдруге."""
     match = [s for s in subs if s["chat_id"] == chat_id]
     if not match:
         tg("sendMessage", {"chat_id": chat_id, "text": "Спочатку оберіть чергу в меню: /menu"})
         return 0
     sub = match[0]
-    wanted = days_for(sub, now.date())
-    schedule, _, _ = build(sub["queue"], posts, now.date(), wanted,
-                           subs_state.get(f"{chat_id}|{sub['queue']}", {}))
+    key = f"{chat_id}|{sub['queue']}"
+    today = now.date()
+    wanted = days_for(sub, today)
+    sub_state = subs_state.get(key, {})
+    schedule, _, current = build(sub["queue"], posts, today, wanted, sub_state)
     if not schedule:
         tg("sendMessage", {"chat_id": chat_id,
                            "text": f"У каналі поки немає графіка для черги {sub['queue']}."})
         return 0
     deliver(sub, schedule, {}, wanted, now, silent=False)
+    keep = {k: v for k, v in sub_state.get("days", {}).items() if k >= today.isoformat()}
+    keep.update(current)
+    record(subs_state, key, {"today": today.isoformat(), "days": keep})
     return 0
 
 
@@ -308,13 +332,13 @@ def main():
             failed = True
             continue
         if new:
-            subs_state[key] = new
-            save_state({"subs": subs_state})  # зберігаємо одразу, щоб не задублювати
+            record(subs_state, key, new)  # зберігаємо одразу, щоб не задублювати
 
     # прибираємо стан тих, хто змінив чергу або відписався
     active = {f"{s['chat_id']}|{s['queue']}" for s in subs}
-    if WORKER_OK and set(subs_state) - active:
-        save_state({"subs": {k: v for k, v in subs_state.items() if k in active}})
+    if WORKER_OK:
+        for key in set(subs_state) - active:
+            record(subs_state, key, drop=True)
     return 1 if failed else 0
 
 
