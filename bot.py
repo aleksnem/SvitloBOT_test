@@ -12,6 +12,10 @@
   SUBSCRIBERS — (необов'язково) додаткові отримувачі, кожен зі своєю чергою:
                 "id=черга, id=черга", напр. "123456789=3.1, -1001234567890=2.2"
   CHANNEL     — канал-джерело, за замовчуванням zoe_alarm
+  STYLE       — (необов'язково) стиль для CHAT_ID і SUBSCRIBERS: detailed | compact | text
+  WORKER_URL  — (необов'язково) адреса Cloudflare Worker з меню; звідти береться список друзів
+  SHARED_SECRET — пароль для доступу до WORKER_URL
+  FORCE_CHAT  — (задає кнопка «Мій графік зараз») надіслати графік цьому id негайно
 """
 import json
 import os
@@ -23,13 +27,16 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
-from render import diff, render
+from render import now_status, render, stats
 
 TZ = ZoneInfo("Europe/Kyiv")
 CHANNEL = os.environ.get("CHANNEL", "zoe_alarm")
 QUEUE = os.environ.get("QUEUE", "6.2")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
+WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
+SHARED_SECRET = os.environ.get("SHARED_SECRET", "")
+FORCE_CHAT = os.environ.get("FORCE_CHAT", "").strip()
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 MONTHS = {
@@ -106,52 +113,91 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def caption(queue, schedule, prev, tomorrow):
-    today = datetime.now(TZ).date()
-    lines = [f"<b>Черга {queue}</b>"]
+WD = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+DEFAULTS = {"style": "detailed", "days": "both", "sound": "all", "caption": "short"}
+
+
+def _dur(m):
+    h, mm = divmod(m, 60)
+    return (f"{h} год {mm} хв" if h and mm else f"{h} год" if h else f"{mm} хв")
+
+
+def message_text(queue, schedule, prev, tomorrow, now):
+    """Повний текст: для стилю «тільки текст» і для повного підпису під картинкою."""
+    today = now.date()
+    lines = [f"⚡ <b>Черга {queue}</b>"]
+    st = now_status(schedule, now)
+    if st:
+        lines.append(("🟢 " if st[0] else "🟠 ") + st[1])
     for d, intervals in schedule:
         label = "Сьогодні" if d == today else "Завтра"
-        mark = " · <b>оновлено</b>" if d in prev else ""
-        lines.append(f"\n<b>{label}, {d:%d.%m}</b>{mark}")
+        mark = " · ⚠️ оновлено" if d in prev else ""
+        lines.append(f"\n📅 <b>{label}, {WD[d.weekday()]} {d:%d.%m}</b>{mark}")
         if intervals:
             lines += [f"🔴 {a} – {b}" for a, b in intervals]
         else:
-            lines.append("🟢 Без відключень")
-        if d in prev:
-            added, removed = diff(prev[d], intervals)
-            if added:
-                lines.append("➕ додали: " + ", ".join(added))
-            if removed:
-                lines.append("➖ скасували: " + ", ".join(removed))
-    if all(d != tomorrow for d, _ in schedule):
-        lines.append(f"\n<i>Завтра, {tomorrow:%d.%m}: графіка ще немає</i>")
+            lines.append("🟢 Відключень не заплановано")
+        on_m, off_m, cnt = stats(intervals)
+        lines.append(f"🟩 Є {_dur(on_m)} · 🟧 Немає {_dur(off_m)} · {cnt} відкл.")
+    if tomorrow and all(d != tomorrow for d, _ in schedule):
+        lines.append(f"\n📅 <b>Завтра, {WD[tomorrow.weekday()]} {tomorrow:%d.%m}</b>\n<i>Графіка ще немає</i>")
     return "\n".join(lines)
 
 
-def send_photo(chat_id, png_bytes, text):
-    r = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
-        files={"photo": ("grafik.png", png_bytes, "image/png")},
-        timeout=60,
-    )
+def short_caption(queue, schedule, prev, now, new_days=()):
+    today = now.date()
+    text = f"⚡ <b>Черга {queue}</b>"
+    if any(d > today for d in new_days):
+        text += " · 🆕 з'явився графік на завтра"
+    if prev:
+        which = " і ".join("сьогодні" if d == today else "завтра" for d in sorted(prev))
+        text += f" · ⚠️ графік на {which} оновлено"
+    return text
+
+
+def quiet(sound, now):
+    """Чи слати без звуку: silent — завжди, night — з 23:00 до 07:00."""
+    return sound == "silent" or (sound == "night" and (now.hour >= 23 or now.hour < 7))
+
+
+def tg(method, data, files=None):
+    r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=60)
     r.raise_for_status()
 
 
+WORKER_OK = True  # чи вдалося отримати список з Worker у цьому запуску
+
+
 def subscribers():
-    """[(chat_id, queue), ...] — основний отримувач + SUBSCRIBERS."""
-    subs = []
+    """Список отримувачів (dict): основний CHAT_ID, SUBSCRIBERS і друзі з меню (Worker)."""
+    global WORKER_OK
+    base = {**DEFAULTS, "style": os.environ.get("STYLE", "") or DEFAULTS["style"], "caption": "full"}
+    subs = {}
     if CHAT_ID:
-        subs.append((CHAT_ID.strip(), QUEUE.strip()))
+        subs[CHAT_ID.strip()] = {**base, "chat_id": CHAT_ID.strip(), "queue": QUEUE.strip()}
     for item in re.split(r"[,;\n]+", os.environ.get("SUBSCRIBERS", "")):
         if "=" in item:
-            chat, queue = item.split("=", 1)
-            subs.append((chat.strip(), queue.strip()))
-    return subs or [("", QUEUE)]  # без отримувачів — режим перевірки (preview.png)
+            chat, queue = (x.strip() for x in item.split("=", 1))
+            subs[chat] = {**base, "chat_id": chat, "queue": queue}
+    if WORKER_URL:
+        try:
+            r = requests.get(f"{WORKER_URL}/subscribers", headers={"X-Key": SHARED_SECRET}, timeout=30)
+            r.raise_for_status()
+            for u in r.json():  # налаштування з меню важливіші за SUBSCRIBERS
+                cid = str(u["chat_id"])
+                subs[cid] = {**DEFAULTS, **{k: v for k, v in u.items() if v}, "chat_id": cid}
+        except Exception as e:
+            print(f"Не вдалося отримати список з Worker: {e}")
+            WORKER_OK = False
+    return list(subs.values())
 
 
-def process(chat_id, queue, posts, today, wanted, sub_state):
-    """Обробляє одного отримувача. Повертає новий стан або None, якщо нічого не слали."""
+def days_for(sub, today):
+    return [today] if sub.get("days") == "today" else [today, today + timedelta(days=1)]
+
+
+def build(queue, posts, today, wanted, sub_state):
+    """-> (schedule, prev, current) для однієї черги."""
     latest = {}  # дата -> intervals з найновішого поста про цю дату
     for text in posts:
         parsed = parse_post(text, queue, today.year)
@@ -165,59 +211,110 @@ def process(chat_id, queue, posts, today, wanted, sub_state):
             latest[d] = [tuple(i) for i in sent[d.isoformat()]]
 
     schedule = [(d, latest[d]) for d in wanted if d in latest]
-    if not schedule:
-        print(f"[{queue}] графіка на сьогодні/завтра поки немає")
-        return None
-
     current = {d.isoformat(): [list(i) for i in iv] for d, iv in schedule}
     prev = {d: [tuple(i) for i in sent[d.isoformat()]]
             for d, _ in schedule
             if d.isoformat() in sent and sent[d.isoformat()] != current[d.isoformat()]}
-    new_days = [d for d, _ in schedule if d.isoformat() not in sent]
-    new_day_started = sub_state.get("today") != today.isoformat()
+    return schedule, prev, current
 
-    if not prev and not new_days and not new_day_started:
-        print(f"[{queue}] без змін")
+
+def deliver(sub, schedule, prev, wanted, now, silent, new_days=()):
+    queue = sub["queue"]
+    tomorrow = wanted[1] if len(wanted) > 1 else None
+    full = message_text(queue, schedule, prev, tomorrow, now)
+    chat_id = sub["chat_id"]
+    if sub["style"] == "text":
+        if BOT_TOKEN and chat_id:
+            tg("sendMessage", {"chat_id": chat_id, "text": full, "parse_mode": "HTML",
+                               "disable_notification": silent})
+        else:
+            print(full)
+        return
+    png = render(queue, schedule, now.date(), prev=prev, tomorrow=tomorrow,
+                 style="compact" if sub["style"] == "compact" else "detailed", now=now)
+    cap = full if sub.get("caption") == "full" else short_caption(queue, schedule, prev, now, new_days)
+    if BOT_TOKEN and chat_id:
+        tg("sendPhoto", {"chat_id": chat_id, "caption": cap, "parse_mode": "HTML",
+                         "disable_notification": silent},
+           files={"photo": ("grafik.png", png, "image/png")})
+    else:
+        name = f"preview-{queue}-{sub['style']}.png"
+        with open(name, "wb") as f:
+            f.write(png)
+        print(cap, f"\n→ {name}")
+
+
+def process(sub, posts, now, sub_state):
+    """Звичайна перевірка одного отримувача. Повертає новий стан або None, якщо нічого не слали."""
+    today = now.date()
+    wanted = days_for(sub, today)
+    schedule, prev, current = build(sub["queue"], posts, today, wanted, sub_state)
+    if not schedule:
+        print(f"[{sub['queue']}] графіка поки немає")
         return None
 
-    png = render(queue, schedule, today, prev=prev, tomorrow=wanted[1])
-    text = caption(queue, schedule, prev, wanted[1])
-    if BOT_TOKEN and chat_id:
-        send_photo(chat_id, png, text)
-        print(f"[{queue}] надіслано в {chat_id}")
-    else:
-        with open(f"preview-{queue}.png", "wb") as f:
-            f.write(png)
-        print(text)
-        print(f"[{queue}] BOT_TOKEN/CHAT_ID не задано — збережено preview-{queue}.png")
+    sent = sub_state.get("days", {})
+    new_days = [d for d, _ in schedule if d.isoformat() not in sent]
+    new_day_started = sub_state.get("today") != today.isoformat()
+    if not prev and not new_days and not new_day_started:
+        print(f"[{sub['queue']}] без змін")
+        return None
 
+    deliver(sub, schedule, prev, wanted, now, quiet(sub.get("sound"), now), new_days)
+    print(f"[{sub['queue']}] надіслано в {sub['chat_id']} ({sub['style']})")
     keep = {k: v for k, v in sent.items() if k >= today.isoformat()}
     keep.update(current)
     return {"today": today.isoformat(), "days": keep}
 
 
+def force_send(chat_id, subs, posts, now, subs_state):
+    """Кнопка «Мій графік зараз»: шле поточний графік негайно, стан не змінює."""
+    match = [s for s in subs if s["chat_id"] == chat_id]
+    if not match:
+        tg("sendMessage", {"chat_id": chat_id, "text": "Спочатку оберіть чергу в меню: /menu"})
+        return 0
+    sub = match[0]
+    wanted = days_for(sub, now.date())
+    schedule, _, _ = build(sub["queue"], posts, now.date(), wanted,
+                           subs_state.get(f"{chat_id}|{sub['queue']}", {}))
+    if not schedule:
+        tg("sendMessage", {"chat_id": chat_id,
+                           "text": f"У каналі поки немає графіка для черги {sub['queue']}."})
+        return 0
+    deliver(sub, schedule, {}, wanted, now, silent=False)
+    return 0
+
+
 def main():
-    today = datetime.now(TZ).date()
-    wanted = [today, today + timedelta(days=1)]
+    now = datetime.now(TZ)
     posts = [text for _, text in fetch_posts(CHANNEL)]
+    subs = subscribers()
 
     state = load_state()
     if "days" in state:  # стан зі старої версії (один отримувач) — переносимо
         state = {"subs": {f"{CHAT_ID.strip()}|{QUEUE.strip()}": state}}
     subs_state = state.get("subs", {})
 
+    if FORCE_CHAT:
+        return force_send(FORCE_CHAT, subs, posts, now, subs_state)
+
     failed = False
-    for chat_id, queue in subscribers():
-        key = f"{chat_id}|{queue}"
+    for sub in subs:
+        key = f"{sub['chat_id']}|{sub['queue']}"
         try:
-            new = process(chat_id, queue, posts, today, wanted, subs_state.get(key, {}))
+            new = process(sub, posts, now, subs_state.get(key, {}))
         except Exception as e:  # помилка одного отримувача не зупиняє інших
-            print(f"[{queue}] помилка для {chat_id}: {e}")
+            print(f"[{sub['queue']}] помилка для {sub['chat_id']}: {e}")
             failed = True
             continue
         if new:
             subs_state[key] = new
             save_state({"subs": subs_state})  # зберігаємо одразу, щоб не задублювати
+
+    # прибираємо стан тих, хто змінив чергу або відписався
+    active = {f"{s['chat_id']}|{s['queue']}" for s in subs}
+    if WORKER_OK and set(subs_state) - active:
+        save_state({"subs": {k: v for k, v in subs_state.items() if k in active}})
     return 1 if failed else 0
 
 
