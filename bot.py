@@ -178,9 +178,34 @@ def quiet(sound, now):
     return sound == "silent" or (sound == "night" and (now.hour >= 23 or now.hour < 7))
 
 
+class ChatGone(Exception):
+    """Людина заблокувала бота, видалила акаунт або бота прибрали з каналу — слати нема куди."""
+
+
 def tg(method, data, files=None):
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=60)
-    r.raise_for_status()
+    if r.ok:
+        return
+    try:
+        desc = r.json().get("description", r.text)
+    except ValueError:
+        desc = r.text
+    gone = ("blocked", "deactivated", "chat not found", "kicked", "not a member", "PEER_ID_INVALID",
+            "have no rights", "CHAT_WRITE_FORBIDDEN", "bot can't initiate")
+    if r.status_code == 403 or any(g.lower() in desc.lower() for g in gone):
+        raise ChatGone(desc)
+    raise RuntimeError(f"Telegram {r.status_code}: {desc}")
+
+
+def report_gone(chat_id, reason):
+    """Повідомити Worker'у, що людина недоступна: він зупинить їй розсилку і напише адміну."""
+    if not WORKER_URL:
+        return
+    try:
+        requests.post(f"{WORKER_URL}/left", headers={"X-Key": SHARED_SECRET},
+                      json={"chat_id": chat_id, "reason": reason}, timeout=30)
+    except Exception as e:
+        print(f"Не вдалося повідомити Worker: {e}")
 
 
 WORKER_OK = True  # чи вдалося отримати список з Worker у цьому запуску
@@ -203,7 +228,7 @@ def subscribers():
             r.raise_for_status()
             for u in r.json():  # налаштування з меню важливіші за SUBSCRIBERS
                 cid = str(u["chat_id"])
-                subs[cid] = {**DEFAULTS, **{k: v for k, v in u.items() if v}, "chat_id": cid}
+                subs[cid] = {**DEFAULTS, **{k: v for k, v in u.items() if v}, "chat_id": cid, "src": "menu"}
         except Exception as e:
             print(f"Не вдалося отримати список з Worker: {e}")
             WORKER_OK = False
@@ -320,13 +345,22 @@ def main():
     subs_state = state.get("subs", {})
 
     if FORCE_CHAT:
-        return force_send(FORCE_CHAT, subs, posts, now, subs_state)
+        try:
+            return force_send(FORCE_CHAT, subs, posts, now, subs_state)
+        except ChatGone as e:
+            print(f"⚠️ {FORCE_CHAT} недоступний: {e}")
+            return 0
 
     failed = False
     for sub in subs:
         key = f"{sub['chat_id']}|{sub['queue']}"
         try:
             new = process(sub, posts, now, subs_state.get(key, {}))
+        except ChatGone as e:  # не помилка бота: людина недоступна — не валимо весь запуск
+            print(f"⚠️ [{sub['queue']}] {sub['chat_id']} недоступний: {e}")
+            if sub.get("src") == "menu":
+                report_gone(sub["chat_id"], str(e))
+            continue
         except Exception as e:  # помилка одного отримувача не зупиняє інших
             print(f"[{sub['queue']}] помилка для {sub['chat_id']}: {e}")
             failed = True
